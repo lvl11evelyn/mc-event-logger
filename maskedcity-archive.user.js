@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MaskedCity Event Archive
 // @namespace    local.maskedcity.archive
-// @version      0.6.17
+// @version      0.6.18
 // @homepageURL  https://github.com/lvl11evelyn/mc-event-logger/blob/main/README.md
 // @updateURL    https://github.com/lvl11evelyn/mc-event-logger/raw/refs/heads/main/maskedcity-archive.user.js
 // @downloadURL  https://github.com/lvl11evelyn/mc-event-logger/raw/refs/heads/main/maskedcity-archive.user.js
@@ -28,6 +28,7 @@
   const known = new WeakMap();
   const petAlerts = new WeakMap();
   const hollowFights = new WeakMap();
+  const rebuiltArenaFights = new WeakMap();
   const PET_RESULT_SELECTOR = '.alert, #petFeedMsg';
   const SERVER_TIME_ZONE = 'America/Los_Angeles';
   const MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
@@ -168,6 +169,108 @@
       specialRewards:uniqueRewards(sections.flatMap(specialRewards)),
       text,snapshotHtml:sections.map(snapshot).join('')
     };
+  }
+  function arenaMetrics(summary) {
+    return [
+      {label:'Total Rounds',value:summary.match(/([\d,]+)\s+rounds?/i)?.[1]},
+      {label:'Hit Rate',value:summary.match(/([\d.]+%)\s+hits/i)?.[1]},
+      {label:'Total Damage',value:summary.match(/([\d,]+)\s+damage/i)?.[1]},
+      {label:'Average Damage',value:summary.match(/\bavg\s+([\d,.]+)/i)?.[1]}
+    ].filter(row=>row.value);
+  }
+  function rebuiltArena(root) {
+    // Fallback for the replay-stage UI. Match completed result semantics,
+    // independently of its CSS names and without reading the animated stage.
+    const sections=Array.from(root.querySelectorAll('section, article'));
+    if (root.matches?.('section, article')) sections.unshift(root);
+    for (const result of sections) {
+      if (!shown(result)) continue;
+      const vs=Array.from(result.querySelectorAll('span,p')).find(node=>
+        !node.childElementCount && /^vs\s+.+?\s*·\s*[\d,]+\s+rounds?$/i.test(clean(node)));
+      if (!vs) continue;
+      const match=clean(vs).match(/^vs\s+(.+?)\s*·\s*([\d,]+)\s+rounds?$/i);
+      const outcome=clean(vs.previousElementSibling);
+      if (!/^(Victory|Defeat|Draw|Loss|Won|Lost)$/i.test(outcome)) continue;
+      let label=null,summary=null,body=null;
+      for (let block=result.nextElementSibling;block;block=block.nextElementSibling) {
+        // Do not borrow another result's log.
+        if (block.matches('section,article') && /\bvs\s+.+?·\s*[\d,]+\s+rounds?/i.test(clean(block))) break;
+        const nodes=[block,...block.querySelectorAll('span,p,h2,h3,summary')];
+        label=nodes.find(node=>!node.childElementCount && /^Battle log$/i.test(clean(node)));
+        if (!label) continue;
+        const heading=label.closest('summary');
+        summary=label.nextElementSibling;
+        if (summary && arenaMetrics(clean(summary)).length>=3) body=heading?heading.nextElementSibling:summary.nextElementSibling;
+        if (body) break;
+        label=summary=null;
+      }
+      if (!body) continue;
+      const lines=Array.from(body.querySelectorAll('.combat-log-line')).map(clean);
+      if (!lines.length) lines.push(...Array.from(body.children,clean).filter(Boolean));
+      if (!lines.some(line=>/^\d+\./.test(line))) continue;
+      const rewardRows=[],containers=new Set();
+      for (const row of result.querySelectorAll('div,li')) {
+        const children=Array.from(row.children);
+        if (children.length!==2) continue;
+        const [first,second]=children,value=clean(first),name=clean(second);
+        if (first.matches('b,strong') && second.matches('span') && value && name) {
+          rewardRows.push({label:/^rep$/i.test(name)?'Reputation':name,value});
+          containers.add(row.parentElement);
+        } else if (first.matches('span') && second.matches('span') && clean(first)
+          && /^(?:MAX LEVEL|\+?[\d,]+\s+EXP\b|Lv\s+\d)/i.test(clean(second))) {
+          rewardRows.push({label:clean(first),value:clean(second)});
+          containers.add(row.parentElement);
+        }
+      }
+      // Defeats can have no payment rows; the completed verdict and paired log are sufficient.
+      let arenaContext='';
+      const surrounding=result.parentElement || root;
+      for (const name of surrounding.querySelectorAll('section b,section strong')) {
+        if (clean(name)!==match[1] || result.contains(name)) continue;
+        const prefix=Array.from(name.parentElement.childNodes).filter(node=>node.nodeType===3)
+          .map(node=>node.textContent).join(' ').replace(/\s+/g,' ').trim();
+        if (/Today's Card|Main Event|Rank\s+[IVX]+|Elite/i.test(prefix)) {arenaContext=prefix;break;}
+      }
+      const flavor=Array.from(result.children).find(node=>node.matches('p'));
+      const notices=Array.from(result.children).filter(node=>!node.contains(vs) && node!==flavor
+        && !containers.has(node) && !node.matches('form,script,style,button')
+        && clean(node) && shown(node)).map(passiveText);
+      const heading=label.closest('summary');
+      const logText=[clean(label),clean(summary),...lines].join('\n');
+      const text=passiveText(result)+'\n\n'+logText;
+      const title='You vs '+match[1]+(arenaContext?' · '+arenaContext:'');
+      return {node:result,body,payload:{
+        type:'arena',title,opponent:match[1],arenaContext,
+        outcome:outcome+' · '+match[2]+' rounds',flavor:clean(flavor),notices,
+        rewards:rewardRows,battleStatistics:arenaMetrics(clean(summary)),lines,
+        specialRewards:specialRewards(result),ingredientDrops:parseIngredients(text),
+        text,snapshotHtml:snapshot(result)+(heading?snapshot(heading):snapshot(label)+snapshot(summary))+snapshot(body)
+      }};
+    }
+    return null;
+  }
+  function captureRebuiltArena() {
+    if (!/^\/arena(?:\/|$)/.test(location.pathname)) return;
+    const root=document.querySelector('main') || document.querySelector('.content-frame') || document;
+    const fight=rebuiltArena(root);
+    if (!fight) return;
+    const {node,payload}=fight,signature=payload.lines.join('\n');
+    let state=rebuiltArenaFights.get(node);
+    // A reused result section gets a new event when its combat log is replaced.
+    if (!state || (state.signature!==signature && !signature.startsWith(state.signature+'\n')))
+      state={token:{},signature};
+    state.signature=signature;rebuiltArenaFights.set(node,state);
+    save(state.token,payload);
+  }
+  function recoverManualArena(record) {
+    if (!/^\/arena(?:\/|$)/.test(record.source?.path || '') || record.revisions.at(-1)?.type!=='manual') return record;
+    const revisions=record.revisions.map(revision=>{
+      if (revision.type!=='manual' || !revision.snapshotHtml) return revision;
+      const root=document.createElement('div');root.innerHTML=revision.snapshotHtml;
+      const fight=rebuiltArena(root);
+      return fight?{...revision,...fight.payload}:revision;
+    });
+    return {...record,revisions};
   }
   function streets(result) {
     // The result, outcome and context are siblings. The job picker between
@@ -347,7 +450,7 @@
   }
   function records() {
     return GM_listValues().filter(key => key.startsWith(PREFIX)).map(key => GM_getValue(key))
-      .filter(record => record && !record.deleted).sort((a,b) => b.firstObservedAt.localeCompare(a.firstObservedAt));
+      .filter(record => record && !record.deleted).map(recoverManualArena).sort((a,b) => b.firstObservedAt.localeCompare(a.firstObservedAt));
   }
   function serverParts(value) {
     const date = new Date(value);
@@ -398,7 +501,7 @@
     const now = new Date().toISOString();
     const serverTime = readServerTime(now);
     const record = state ? structuredClone(state.record) : {
-      schemaVersion: 1, recorderVersion: '0.6.17', id: crypto.randomUUID(),
+      schemaVersion: 1, recorderVersion: '0.6.18', id: crypto.randomUUID(),
       firstObservedAt: now, firstServerTime: serverTime, source: {origin: location.origin, path: location.pathname},
       captureMethod: forceNew ? 'manual' : 'dom-observer', revisions: []
     };
@@ -419,18 +522,20 @@
   function scan(root = document) {
     if (!allowed() || !root.querySelectorAll) return;
     if (root===document) rememberPetSpecies();
+    let arenaCaptured=false;
     const reports = Array.from(root.querySelectorAll(RESULT_SELECTOR));
     if (root.matches?.(RESULT_SELECTOR)) reports.push(root);
     reports.forEach(report => {
       // A replaced result has already been archived with its sibling rewards
       // and stats. Don't overwrite it with a now-detached, incomplete view.
       if (!report.isConnected && known.has(report)) return;
-      if (report.matches('.arena-report') && report.querySelector('.combat-log-line')) save(report, arena(report));
+      if (report.matches('.arena-report') && report.querySelector('.combat-log-line')) {save(report, arena(report));arenaCaptured=true;}
       else if (report.matches('.ar-result')) {
-        const payload=modernArena(report);if (payload) save(report,payload);
+        const payload=modernArena(report);if (payload) {save(report,payload);arenaCaptured=true;}
       }
       else if (report.matches('.st-hit') && clean(report.querySelector('.st-hit__line, .st-hit__cash'))) save(report, streets(report));
     });
+    if (root===document && !arenaCaptured) captureRebuiltArena();
     const hollowPanels=Array.from(root.querySelectorAll('#hlFight'));
     if (root.matches?.('#hlFight')) hollowPanels.push(root);
     hollowPanels.forEach(panel=>captureHollow(panel));
@@ -499,8 +604,10 @@
         + section('Boosts', current.boostDetails?.length ? table(['Boost','Applies to','Value'], current.boostDetails.map(row => [row.label,row.kind,row.value])) : (current.boosts?.length ? `<ul>${current.boosts.map(boost => `<li>${escape(boost)}</li>`).join('')}</ul>` : ''))
         + section('Street level', paragraph(current.streetLevel) + paragraph(current.notes));
     }
-    if (current.type === 'arena') return section('Outcome', paragraph(current.outcome))
+    if (current.type === 'arena') return section('Fight context',paragraph(current.arenaContext))
+      + section('Outcome', paragraph(current.outcome)+paragraph(current.flavor))
       + section('Rewards', pairs(ingredientRewards(current)))
+      + section('Progression · bonuses',(current.notices || []).map(paragraph).join(''))
       + section('Battle statistics', pairs(current.battleStatistics))
       + section('Fight log', current.lines?.length ? `<div class="fight-log">${current.lines.map(line => `<p>${escape(line)}</p>`).join('')}</div>` : '');
     return section('Captured content', `<pre>${escape(current.text || '')}</pre>`);
@@ -531,7 +638,7 @@
   }
   function deleteSection(group) {
     const type=group.dataset.type,label=sectionLabel(group);
-    const selected=records().filter(record=>recordSection(record)===type);
+    const selected=records().filter(record=>recordSection(record)===type).map(record=>GM_getValue(PREFIX+record.id));
     const batch={records:[],section:{type,hidden:hiddenSections.has(type),open:group.open,
       layout:layoutPreferences[type]?structuredClone(layoutPreferences[type]):null}};
     // Track each completed write so even a partial storage failure is undoable.
